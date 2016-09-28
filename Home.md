@@ -325,6 +325,18 @@
 
 ---
 
+module SeqComposer
+
+        open System
+        open System.Collections
+        open System.Collections.Generic
+
+        let noReset ()         = failwith "noReset"
+        let notStarted ()      = failwith "notStarted"
+        let alreadyFinished () = failwith "alreadyFinished"
+
+        let checkNonNull t o   = if isNull o then failwith t
+
         module Helpers =
             // used for performance reasons; these are not recursive calls, so should be safe
             let inline avoidTailCall x =
@@ -345,6 +357,8 @@
             abstract ComposeFilter        : Filter<'T>       -> SeqComponent<'T,'U>
             abstract ComposeFilterMap<'S> : FilterMap<'S,'T> -> SeqComponent<'S,'U>
             abstract ComposeMapFilter<'S> : MapFilter<'S,'T> -> SeqComponent<'S,'U>
+
+            override first.Composer (second:SeqComponent<'U,'V>) : SeqComponent<'T,'V> = upcast Composed (first, second)
 
             default second.ComposeMap<'S>       (first:Map<'S,'T>)       : SeqComponent<'S,'U> = upcast Composed (first, second)
             default second.ComposeFilter        (first:Filter<'T>)       : SeqComponent<'T,'U> = upcast Composed (first, second)
@@ -440,42 +454,43 @@
             member __.Filter : Filter<'T> = filter
             member __.Map    : Map<'T,'U> = map
 
-        [<AbstractClass>]
-        type SeqProcessNextBase<'T> () =
-            abstract member Compose<'U> : SeqComponent<'T,'U> -> IEnumerable<'U>
+        and Pairwise<'T> () =
+            inherit SeqComponent<'T,'T*'T>()
+
+            let mutable isFirst = true
+            let mutable lastValue = Unchecked.defaultof<'T>
+
+            override __.ProcessNext (input:'T, output:byref<'T*'T>) : bool = 
+                if isFirst then
+                    lastValue <- input
+                    isFirst <- false
+                    false
+                else
+                    output <- lastValue, input
+                    lastValue <- input
+                    true
+
+        and Skip<'T> (skipCount:int) =
+            inherit SeqComponent<'T,'T>()
+
+            let mutable count = 0
+
+            override __.ProcessNext (input:'T, output:byref<'T>) : bool = 
+                if count < skipCount then
+                    count <- count + 1
+                    false
+                else
+                    output <- input
+                    true
 
         type SeqProcessNextStates =
-            | PreGetEnumerator = 0
             | NotStarted = 1
             | Finished = 2
             | InProcess = 3
 
-        type SeqProcessNext<'T,'U>(generator:IEnumerable<'T>, t2u:SeqComponent<'T,'U>, state:SeqProcessNextStates) =
-            inherit SeqProcessNextBase<'U>()
-
-            let mutable state = state
-
-            let mutable source =
-                match state with
-                | SeqProcessNextStates.PreGetEnumerator -> Unchecked.defaultof<IEnumerator<'T>>
-                | SeqProcessNextStates.NotStarted -> generator.GetEnumerator ()
-                | _ -> failwith "unexpected logic"
-            
-#if FX_ATLEAST_45
-            let initialThreadId = System.Environment.CurrentManagedThreadId
-            let getEnumerator (this:SeqProcessNext<'T,'U>) : IEnumerator<'U> =
-                // state management with InitialThreadId copied from c# generated code to avoid extra object
-                if state = SeqProcessNextStates.PreGetEnumerator && initialThreadId = Environment.CurrentManagedThreadId then
-                    source <- generator.GetEnumerator ()
-                    state <- SeqProcessNextStates.NotStarted
-                    upcast this
-                else
-                    upcast (new SeqProcessNext<'T,'U>(generator, t2u, SeqProcessNextStates.NotStarted))
-#else
-            let getEnumerator (_this:SeqProcessNext<'T,'U>) : IEnumerator<'U> =
-                upcast (new SeqProcessNext<'T,'U>(generator, t2u, SeqProcessNextStates.NotStarted))
-#endif
-
+        type SeqEnumerator<'T,'U>(enumerator:IEnumerator<'T>, t2u:SeqComponent<'T,'U>) =
+            let mutable source = enumerator
+            let mutable state = SeqProcessNextStates.NotStarted
             let mutable current = Unchecked.defaultof<_>
 
             let rec moveNext () =
@@ -487,11 +502,6 @@
                 else
                     state <- SeqProcessNextStates.Finished
                     false
-
-            new (generator, t2u) = new SeqProcessNext<'T,'U>(generator, t2u, SeqProcessNextStates.PreGetEnumerator)
-
-            override __.Compose (u2v:SeqComponent<'U,'V>) =
-                new SeqProcessNext<'T,'V>(generator, t2u.Composer u2v, SeqProcessNextStates.PreGetEnumerator) :> IEnumerable<'V>
 
             interface IDisposable with
                 member x.Dispose():unit =
@@ -516,25 +526,49 @@
                     | _ -> ()
                     current
 
+        [<AbstractClass>]
+        type SeqEnumerableBase<'T> () =
+            abstract member Compose<'U> : SeqComponent<'T,'U> -> IEnumerable<'U>
+
+        type SeqEnumerable<'T,'U>(generator:IEnumerable<'T>, t2u:SeqComponent<'T,'U>) =
+            inherit SeqEnumerableBase<'U>()
+
+            let getEnumerator () : IEnumerator<'U> =
+                upcast (new SeqEnumerator<'T,'U>(generator.GetEnumerator(), t2u))
+
             interface IEnumerable with
-                member this.GetEnumerator () : IEnumerator = upcast (getEnumerator this)
+                member this.GetEnumerator () : IEnumerator = upcast (getEnumerator ())
         
             interface IEnumerable<'U> with
-                member this.GetEnumerator () : IEnumerator<'U> = getEnumerator this
+                member this.GetEnumerator () : IEnumerator<'U> = getEnumerator ()
 
-
+            override __.Compose (u2v:SeqComponent<'U,'V>) =
+                new SeqEnumerable<'T,'V>(generator, t2u.Composer u2v) :> IEnumerable<'V>
 
         [<CompiledName("Filter")>]
         let filter<'T> (f:'T->bool) (source:seq<'T>) : seq<'T> =
             checkNonNull "source" source
             match source with
-            | :? SeqProcessNextBase<'T> as s -> s.Compose (Filter f)
-            | _ -> upcast (new SeqProcessNext<_,_>(source, Filter f))
-
+            | :? SeqEnumerableBase<'T> as s -> s.Compose (Filter f)
+            | _ -> upcast (new SeqEnumerable<_,_>(source, Filter f))
 
         [<CompiledName("Map")>]
         let map<'T,'U> (f:'T->'U) (source:seq<'T>) : seq<'U> =
             checkNonNull "source" source
             match source with
-            | :? SeqProcessNextBase<'T> as s -> s.Compose (Map f)
-            | _ -> upcast (new SeqProcessNext<_,_>(source, Map f))
+            | :? SeqEnumerableBase<'T> as s -> s.Compose (Map f)
+            | _ -> upcast (new SeqEnumerable<_,_>(source, Map f))
+
+        [<CompiledName("Pairwise")>]
+        let pairwise<'T> (source:seq<'T>) : seq<'T*'T> =
+            checkNonNull "source" source
+            match source with
+            | :? SeqEnumerableBase<'T> as s -> s.Compose (Pairwise ())
+            | _ -> upcast (new SeqEnumerable<_,_>(source, Pairwise ()))
+
+        [<CompiledName("Skip")>]
+        let skip<'T> (count:int) (source:seq<'T>) : seq<'T> =
+            checkNonNull "source" source
+            match source with
+            | :? SeqEnumerableBase<'T> as s -> s.Compose (Skip count)
+            | _ -> upcast (new SeqEnumerable<_,_>(source, Skip count))
